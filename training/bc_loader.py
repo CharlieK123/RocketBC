@@ -123,14 +123,14 @@ def _phys_divisor(name):
         if "ang_vel" in name: return 6000.0, False       # 6 rad/s x1000
         if "vel" in name:     return 60000.0, False      # 6000 uu/s x10
         if name.endswith("pos_x"): return 4096.0, False
-        if name.endswith("pos_y"): return 5120.0, False
+        if name.endswith("pos_y"): return 6000.0, False  # back NET (goal recess), not wall
         if name.endswith("pos_z"): return 2044.0, False
         if "rot" in name: return _PI, False
     if name.startswith("player.") or name.startswith("opponent."):
         if "ang_vel" in name: return 5500.0, False       # 5.5 rad/s x1000
         if "vel" in name:     return 23000.0, False      # 2300 uu/s x10
         if name.endswith("pos_x"): return 4096.0, False
-        if name.endswith("pos_y"): return 5120.0, False
+        if name.endswith("pos_y"): return 6000.0, False  # back NET (goal recess), not wall
         if name.endswith("pos_z"): return 2044.0, False
         if "rot" in name: return _PI, False
         if name.endswith(".boost"): return 255.0, False
@@ -469,6 +469,29 @@ def decode_actions(idx, centers):
     return out
 
 
+# Lookup-table action space (action_lookup=...): instead of 8 per-axis class
+# indices, each frame's action maps to its nearest entry of a [K, 8] table of
+# controller values (e.g. training/action_table.npy, mined from the replays) and
+# the loader yields ONE int64 label in [0, K). Buttons are weighted 3x in the
+# nearest-entry metric so a match never trades a jump/boost/handbrake flip for
+# analog error. Deploy decode is table[label].
+_LOOKUP_BUTTON_WEIGHT = np.array([1, 1, 1, 1, 1, 3, 3, 3], np.float32)
+
+
+def build_lookup_relabel(table, centers, chunk=4096):
+    """[prod(bin_counts)] int64: nearest table row for every 8-axis combo id."""
+    sizes = [len(c) for c in centers]
+    combos = np.stack(np.unravel_index(np.arange(int(np.prod(sizes))), sizes,
+                                       order="F"), axis=1)
+    dec = decode_actions(combos, centers)                       # [N, 8] bin centers
+    out = np.empty(len(dec), np.int64)
+    for i in range(0, len(dec), chunk):
+        c = dec[i:i + chunk]
+        dist = (((c[:, None] - table[None]) * _LOOKUP_BUTTON_WEIGHT) ** 2).sum(-1)
+        out[i:i + chunk] = dist.argmin(1)
+    return out
+
+
 def bc_split_indices(feature_names):
     """(obs_idx, action_idx): action = the 8 self `player.act.*` (BC target);
     obs = every column that is NOT a controller input of either car."""
@@ -495,11 +518,15 @@ class BCDataset(IterableDataset):
       mirror    : also emit the RLGym team-inverted view (correct free 2x data).
       discretize: yield int64 multi-discrete class indices (head sizes bin_counts)
                   instead of floats; map back with self.decode(idx).
+      action_lookup: path to (or array of) a [K, 8] lookup table of controller
+                  values; yields ONE int64 label in [0, K) per frame (nearest
+                  table entry). Mutually exclusive with discretize. Decode with
+                  self.decode(label) -> continuous 8-dim action.
     """
 
     def __init__(self, shards_dir, normalize="physical", shuffle=True, seed=0,
                  drop_noise=True, resume="go", pad_state=False, mirror=False,
-                 discretize=False, jump_flags=True):
+                 discretize=False, jump_flags=True, action_lookup=None):
         self.files = sorted(glob.glob(str(Path(shards_dir) / "shard_*.zst")))
         if not self.files:
             raise FileNotFoundError(f"no shard_*.zst in {shards_dir}")
@@ -546,8 +573,25 @@ class BCDataset(IterableDataset):
         self.bin_centers = bc_bin_centers(self.action_names)
         self.bin_counts = [len(c) for c in self.bin_centers]
 
+        self.lookup_table = None
+        if action_lookup is not None:
+            if discretize:
+                raise ValueError("discretize and action_lookup are mutually exclusive")
+            if isinstance(action_lookup, (str, Path)):
+                action_lookup = np.load(action_lookup)
+            self.lookup_table = np.asarray(action_lookup, np.float32)   # [K, 8]
+            if self.lookup_table.shape[1] != self.action_dim:
+                raise ValueError(f"lookup table must be [K, {self.action_dim}]")
+            self.n_actions = len(self.lookup_table)
+            self._radix = np.concatenate(
+                [[1], np.cumprod(self.bin_counts[:-1])]).astype(np.int64)
+            self._relabel = build_lookup_relabel(self.lookup_table, self.bin_centers)
+
     def decode(self, idx):
-        """int class indices[...,8] -> continuous controller values[...,8]."""
+        """Class indices -> continuous controller values[...,8].
+        Lookup mode: labels[...] -> table rows. Multi-discrete: indices[...,8]."""
+        if self.lookup_table is not None:
+            return self.lookup_table[np.asarray(idx)]
         return decode_actions(idx, self.bin_centers)
 
     def _finalize_obs(self, obs, pads, flags):
@@ -600,24 +644,31 @@ class BCDataset(IterableDataset):
                 obs = self._finalize_obs(frame[:, self.obs_idx],
                                          frame_pads, flags).astype(np.float32)
                 act = frame[:, self.action_idx].astype(np.float32)  # already normalized
-                if self.discretize:
+                if self.lookup_table is not None:
+                    ids = discretize_actions(np.clip(act, -1.0, 1.0),
+                                             self.bin_centers) @ self._radix
+                    act = self._relabel[ids]                        # [N] int64 labels
+                elif self.discretize:
                     act = discretize_actions(np.clip(act, -1.0, 1.0), self.bin_centers)
                 for t in rows:
-                    yield torch.from_numpy(obs[t]), torch.from_numpy(act[t])
+                    yield torch.as_tensor(obs[t]), torch.as_tensor(act[t])
 
 
 def build_bc_loader(shards_dir, batch_size=256, normalize="physical", shuffle=True,
                     num_workers=0, seed=0, drop_noise=True, resume="go",
-                    pad_state=False, mirror=False, discretize=False, jump_flags=True):
+                    pad_state=False, mirror=False, discretize=False, jump_flags=True,
+                    action_lookup=None):
     """DataLoader yielding (state[B, state_dim], action[B, 8]) for behavioral cloning.
     Defaults: physical obs normalization, kickoff/goal/demo frames dropped, and
     jump_flags=True (drop the 6 broken *_active counters, add 4 reconstructed
     can_jump/can_flip flags). Set mirror=True for the team-inverted 2x view;
     discretize=True for int64 multi-discrete class indices (head sizes ds.bin_counts),
-    decode with ds.decode(idx)."""
+    decode with ds.decode(idx); action_lookup=<path or [K,8] array> for single int64
+    labels[B] over a lookup table (train one K-way softmax, decode ds.decode(label))."""
     ds = BCDataset(shards_dir, normalize=normalize, shuffle=shuffle, seed=seed,
                    drop_noise=drop_noise, resume=resume, pad_state=pad_state,
-                   mirror=mirror, discretize=discretize, jump_flags=jump_flags)
+                   mirror=mirror, discretize=discretize, jump_flags=jump_flags,
+                   action_lookup=action_lookup)
     return torch.utils.data.DataLoader(ds, batch_size=batch_size, num_workers=num_workers), ds
 
 

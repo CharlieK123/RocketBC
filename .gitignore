@@ -1,0 +1,19 @@
+# dataset shards (27GB — regenerate/copy locally, never commit)
+data/
+
+# training outputs
+*.pt
+wandb/
+audit_report/
+
+# environment / IDE
+.venv/
+.idea/
+.claude/settings.local.json
+
+# python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
