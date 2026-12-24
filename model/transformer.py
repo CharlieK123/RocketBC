@@ -1,4 +1,5 @@
 from model.observation2 import ObjectEncoder
+from model.per_token_ffn import TokenFFN
 import torch
 import torch.nn as nn
 import math
@@ -13,6 +14,7 @@ class Transformer(nn.Module):
         # make essential variables class global
         self.blocks = blocks
         self.dim = residual_dim
+        self.tokens = len(obj_lengths)
 
         # otherwise pytorch will error
         if residual_dim % att_heads != 0:
@@ -21,13 +23,12 @@ class Transformer(nn.Module):
         # FFN: 1 layer w GeLU activation
         # MHA: n head attention
         # norm: LayerNorm
-        ffn = lambda: nn.Sequential(nn.Linear(residual_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, residual_dim))
+        ffn = lambda: TokenFFN(self.tokens, residual_dim, hidden_dim)
         att = lambda: nn.MultiheadAttention(self.dim, att_heads, batch_first=True)
         norm = lambda: nn.LayerNorm(self.dim, eps=1e-6)
 
         # Transformer assumes the data is already encoded in shape [B, OBJS * HIST, DIM]
         self.embedding = ObjectEncoder(obj_lengths, residual_dim, emb_dim)
-
 
         self.attention = nn.ModuleList([att() for _ in range(blocks)])
         self.ffn = nn.ModuleList([ffn() for _ in range(blocks)])

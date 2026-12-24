@@ -203,24 +203,33 @@ def apply_invert(a, plan):
 # =========================================================================== #
 # Live-play mask — drop dead-time noise (kickoff freeze / post-goal / demos).
 # =========================================================================== #
-def live_play_mask(seg, feature_names, resume="go", freeze_speed=1000.0):
+def live_play_mask(seg, feature_names, resume="go", freeze_speed=1000.0,
+                   keep_countdown=False, keep_post_goal=False):
     """Per-frame boolean over ONE replay's rows: True = live play, False = noise.
     Drops the kickoff freeze/pre-touch, the post-goal explosion+reset window, and
     demolished-car frames (position nan->0). `resume`: "go" keeps the kickoff
     drive-to-ball, "first_touch" drops the whole pre-touch kickoff. Call PER replay
-    (scores are cumulative within a replay)."""
+    (scores are cumulative within a replay).
+      keep_countdown : keep the pre-touch kickoff frames, INCLUDING the frozen
+        countdown. Deploy starts from exactly this stationary state; dropping it
+        leaves a coverage hole the model fills with the no-op action.
+      keep_post_goal : keep the goal->reset window. CAUTION: the recorded ball is
+        frozen (vel=0) for the whole ~7s window, so these obs are physically
+        inconsistent; car physics is real but labels are ~30% celebration idle."""
     def col(name):
         return seg[:, feature_names.index(name)]
 
     bhh = col("env.ball_has_been_hit") >= 0.5
     total_score = col("env.blue_score") + col("env.orange_score")
     dead = ~bhh                                  # freeze + pre-first-touch
+    goal_dead = np.zeros(len(seg), dtype=bool)
     goal_frames = np.where(np.diff(total_score) > 0)[0] + 1
     for g in goal_frames:                        # goals are few per game
         j = g
         while j < len(seg) and bhh[j]:           # explosion: goal -> reset
-            dead[j] = True
+            goal_dead[j] = True
             j += 1
+    dead |= goal_dead
 
     if resume == "go":
         # keep the drive-to-ball: within each dead span, un-drop everything after
@@ -236,6 +245,13 @@ def live_play_mask(seg, feature_names, resume="go", freeze_speed=1000.0):
             fz = np.where(frozen[a:b])[0]
             if len(fz):                          # resume after last frozen frame
                 dead[a + fz[-1] + 1: b] = False
+
+    # keep-flags apply AFTER the resume logic so its spans (and therefore the
+    # base mask) are unchanged: each flag strictly ADDS frames back.
+    if keep_countdown:
+        dead &= bhh                              # un-drop all pre-touch frames
+    if keep_post_goal:
+        dead &= ~goal_dead                       # un-drop goal -> reset windows
 
     # demolished car: position comes through as all-zero for ~3s; mark dead.
     for who in ("player", "opponent"):
@@ -369,33 +385,60 @@ JF_CEIL_Z = 2004.0       # ceiling at 2044
 JF_WALL_X = 4056.0       # side walls at 4096
 JF_WALL_Y = 5080.0       # back walls at 5120
 JF_FLIP_WINDOW_S = 1.25  # dodge is available for 1.25s after leaving the ground
+JF_BALL_TOUCH_R = 170.0  # ball radius ~93 + belly/wheel clearance: flip-reset range
+# can_flip is emitted as the REMAINING WINDOW FRACTION (1 just after leaving a
+# surface -> 0 at expiry/after consumption), not a boolean — "flip expires in
+# 0.1s" and "flip fresh for 1.1s" are different states. Airborne underside
+# contact with the ball restarts the window (flip reset). can_jump stays the
+# position-threshold boolean (deploy mirrors it; see play.py).
 JUMP_FLAG_NAMES = ["player.can_jump", "player.can_flip",
                    "opponent.can_jump", "opponent.can_flip"]
 # the 6 raw counter columns these flags REPLACE in the observation
 _COUNTER_SUFFIXES = ("jump_active", "dodge_active", "double_jump_active")
 
+# opp_buttons=True: append the opponent's two VISUALLY OBSERVABLE inputs (boost
+# flames, jump animation) to the obs. Demonstrators reacted to these on screen;
+# they are NOT hidden information like the rest of opponent.act.*.
+OPP_BUTTON_NAMES = ["opponent.boosting", "opponent.jump_held"]
+_OPP_BUTTON_COLS = ["opponent.act.boost", "opponent.act.jump"]
+
 
 def _car_jump_flags(seg, ix, prefix, win):
-    """(can_jump[n], can_flip[n]) float32 for one car in one replay segment."""
+    """(can_jump[n], flip_frac[n]) float32 for one car in one replay segment.
+    flip_frac = remaining flip-window fraction in (0,1], 0 when unavailable."""
     z = seg[:, ix[f"{prefix}.pos_z"]]
     x = seg[:, ix[f"{prefix}.pos_x"]]
     y = seg[:, ix[f"{prefix}.pos_y"]]
     on_surf = (z < JF_FLOOR_Z) | (z > JF_CEIL_Z) | (np.abs(x) > JF_WALL_X) | (np.abs(y) > JF_WALL_Y)
     n = len(seg)
     idx = np.arange(n)
-    last_surf = np.maximum.accumulate(np.where(on_surf, idx, -1))
-    since = idx - last_surf                          # 0 on surface, else frames airborne
     can_jump = on_surf.astype(np.float32)            # (ledge coyote-jump not modeled)
-    can_flip = ((since > 0) & (since <= win)).astype(np.float32)
+
+    # flip reset: airborne underside ball contact restarts the flip window
+    car = np.stack([x, y, z], axis=1).astype(np.float64)
+    ball = np.stack([seg[:, ix["ball.pos_x"]], seg[:, ix["ball.pos_y"]],
+                     seg[:, ix["ball.pos_z"]]], axis=1).astype(np.float64)
+    up = np.stack([seg[:, ix[f"{prefix}.up_x"]], seg[:, ix[f"{prefix}.up_y"]],
+                   seg[:, ix[f"{prefix}.up_z"]]], axis=1).astype(np.float64)
+    rel = ball - car
+    touch = (((rel ** 2).sum(1) < JF_BALL_TOUCH_R ** 2)
+             & ((rel * up).sum(1) < 0.0) & ~on_surf)
+    surf_or_reset = on_surf | touch
+
+    last_surf = np.maximum.accumulate(np.where(surf_or_reset, idx, -1))
+    since = idx - last_surf                          # 0 on surface/reset, else airborne
+    flip_frac = np.where(since > 0,
+                         np.clip((win - since + 1) / win, 0.0, 1.0),
+                         0.0).astype(np.float32)
     # consume-once: after the first dodge/double-jump of an air-period, flip is gone.
     dc = np.round(seg[:, ix[f"{prefix}.dodge_active"]])
     dj = np.round(seg[:, ix[f"{prefix}.double_jump_active"]])
     consume = (np.concatenate([[False], np.diff(dc) > 0])
                | np.concatenate([[False], np.diff(dj) > 0]))
-    nxt = np.minimum.accumulate(np.where(on_surf, idx, n)[::-1])[::-1]  # next surface frame
+    nxt = np.minimum.accumulate(np.where(surf_or_reset, idx, n)[::-1])[::-1]
     for e in np.nonzero(consume)[0]:
-        can_flip[e + 1: nxt[e]] = 0.0
-    return can_jump, can_flip
+        flip_frac[e + 1: nxt[e]] = 0.0
+    return can_jump, flip_frac
 
 
 def reconstruct_jump_flags(seg, fnames, fps=10):
@@ -419,6 +462,108 @@ def shard_jump_flags(arr, meta):
         lo, L = r["start"], r["start"] + r["length"]
         out[lo:L] = reconstruct_jump_flags(a[lo:L], fnames, fps=fps)
     return out
+
+
+# =========================================================================== #
+# Jump-label repair (fix_jump_labels=True). At 10 fps act.jump is a BUTTON-STATE
+# sample: ~50% of dodges show jump=0 at the event frame (the tap fell between
+# samples) and ~15% read as an ambiguous hold, so the labels cannot express most
+# flips. The jump/dodge/double-jump COUNTER DELTAS are the reliable event signal
+# (see jump-flag notes above) — inject the lost press: jump=1 at the event frame,
+# jump=0 the frame before (projects held-through dodges onto the release->press
+# the game's state machine actually requires; behaviorally identical).
+# =========================================================================== #
+def _counter_events(seg, ix, who, counter):
+    cnt = np.round(seg[:, ix[f"{who}.{counter}"]])
+    return np.nonzero(np.diff(cnt) > 0)[0] + 1
+
+
+def fix_jump_labels(seg, fnames):
+    """In-place act.jump repair for BOTH cars over ONE replay segment (RAW units).
+    Flip events (dodge/double-jump) get a hard press at the event frame and a hard
+    release the frame before. A first-jump press colliding with that release (fast
+    jump->dodge, ~40%% of flips) is retimed ONE frame earlier — press(e-2),
+    release(e-1), press(e) — so the sequence stays executable with hold semantics.
+    Returns the number of frames whose jump label changed."""
+    ix = {n: i for i, n in enumerate(fnames)}
+    changed = 0
+    for who in ("player", "opponent"):
+        jcol = ix[f"{who}.act.jump"]
+        j = seg[:, jcol]
+        before = j.copy()
+        flips = set(np.concatenate([_counter_events(seg, ix, who, "dodge_active"),
+                                    _counter_events(seg, ix, who, "double_jump_active")]).tolist())
+        # adjacent flip events are carball jitter (one flip per air period): keep the first
+        flips = {e for e in flips if (e - 1) not in flips}
+        firsts = _counter_events(seg, ix, who, "jump_active")
+        firsts = firsts[~np.isin(firsts - 1, firsts)]      # same climb dedup
+        for e in flips:                          # hard: press at e, release at e-1
+            j[e] = 1.0
+            if e >= 1:
+                j[e - 1] = 0.0
+        for f in firsts:
+            if (f in flips) or (f + 1 in flips):  # collides with a flip's release
+                t = f - 1 if (f + 1 in flips) else f - 2
+            else:
+                t = f
+            if t < 0:
+                continue
+            j[t] = 1.0                           # the (possibly retimed) first press
+            if t >= 1 and (t - 1) not in flips:
+                j[t - 1] = 0.0                   # guarantee a fresh 0->1 edge
+        changed += int((j != before).sum())
+    return changed
+
+
+def fix_dodge_directions(seg, fnames):
+    """In-place act.pitch/act.yaw repair for BOTH cars over ONE replay segment
+    (RAW units). ~90% of dodge events carry a neutral stick label (the ~50ms
+    flick falls between 10 fps samples), so the press injected by
+    fix_jump_labels decodes as a DIRECTIONLESS double-jump. The dodge impulse
+    is recoverable from physics: horizontal delta-v over (e-1, e], rotated into
+    the car's pre-dodge heading, IS the applied dodge direction. Surviving
+    stick labels are overridden too — a large share are flip-cancel artifacts
+    (label points opposite the measured impulse). Writes a full-deflection
+    stick (max component +-1) at the event frame and zeroes roll there;
+    downstream discretization snaps to bins. Returns events repaired."""
+    ix = {n: i for i, n in enumerate(fnames)}
+    changed = 0
+    for who in ("player", "opponent"):
+        dodges = _counter_events(seg, ix, who, "dodge_active")
+        if not len(dodges):
+            continue
+        djs = set(_counter_events(seg, ix, who, "double_jump_active").tolist())
+        keep = set()
+        for e in dodges:
+            if e >= 1 and e not in djs and (e - 1) not in keep:
+                keep.add(e)
+        vel = seg[:, [ix[f"{who}.vel_x"], ix[f"{who}.vel_y"]]]
+        fwd = seg[:, [ix[f"{who}.fwd_x"], ix[f"{who}.fwd_y"]]]
+        pcol, ycol, rcol = (ix[f"{who}.act.pitch"], ix[f"{who}.act.yaw"],
+                            ix[f"{who}.act.roll"])
+        tcol, scol, hcol = (ix[f"{who}.act.throttle"], ix[f"{who}.act.steer"],
+                            ix[f"{who}.act.handbrake"])
+        for e in keep:
+            dv = vel[e] - vel[e - 1]
+            f2 = fwd[e - 1]
+            fn = np.linalg.norm(f2)
+            if fn < 1e-3 or np.linalg.norm(dv) < 1e-3:
+                continue                       # nose-vertical / no impulse: skip
+            f2 = f2 / fn
+            ahead = float(dv @ f2)
+            side = float(dv @ np.array([f2[1], -f2[0]]))   # car-right component
+            m = max(abs(ahead), abs(side))
+            seg[e, pcol] = -ahead / m          # stick fwd = pitch -1 (front flip)
+            seg[e, ycol] = side / m
+            seg[e, rcol] = 0.0
+            # canonicalize the flip-irrelevant axes so the lookup snap cannot
+            # trade the stick away for a throttle/steer match (game ignores
+            # these during the dodge tick anyway)
+            seg[e, tcol] = 1.0
+            seg[e, scol] = 0.0
+            seg[e, hcol] = 0.0
+            changed += 1
+    return changed
 
 
 # =========================================================================== #
@@ -526,17 +671,30 @@ class BCDataset(IterableDataset):
 
     def __init__(self, shards_dir, normalize="physical", shuffle=True, seed=0,
                  drop_noise=True, resume="go", pad_state=False, mirror=False,
-                 discretize=False, jump_flags=True, action_lookup=None):
+                 discretize=False, jump_flags=True, action_lookup=None,
+                 fix_jump_labels=False, opp_buttons=False, batch_frames=None,
+                 keep_countdown=False, keep_post_goal=False):
         self.files = sorted(glob.glob(str(Path(shards_dir) / "shard_*.zst")))
         if not self.files:
             raise FileNotFoundError(f"no shard_*.zst in {shards_dir}")
         self.shuffle, self.seed = shuffle, seed
         self.drop_noise, self.resume = drop_noise, resume
+        # keep_countdown/keep_post_goal: un-drop dead-time classes (see live_play_mask)
+        self.keep_countdown, self.keep_post_goal = keep_countdown, keep_post_goal
         self.pad_state, self.mirror = pad_state, mirror
         self.discretize = discretize
         # jump_flags=True: drop the 6 broken *_active counter columns from the obs
         # and append 4 reconstructed 0/1 flags (player/opponent can_jump/can_flip).
         self.jump_flags = jump_flags
+        # fix_jump_labels=True: repair act.jump from the counter-delta events so
+        # dodges lost by 10 fps button-state sampling become expressible labels.
+        self.fix_jump_labels = fix_jump_labels
+        # opp_buttons=True: append opponent boosting/jump_held (visible cues).
+        self.opp_buttons = opp_buttons
+        # batch_frames=N: yield pre-stacked batches [N, state_dim]/[N] instead of
+        # single frames — avoids per-frame python/collate overhead (~10x+ faster).
+        # Use DataLoader(batch_size=None) with this.
+        self.batch_frames = batch_frames
 
         _, meta = load_shard(self.files[0])
         self.base_names = list(meta["feature_names"])            # full frame (raw)
@@ -562,11 +720,16 @@ class BCDataset(IterableDataset):
                 self.mean = self.std = None
 
         # obs column order: [physics/env (minus counters)] + [pads?] + [jump flags?]
+        # + [opp buttons?]
         self.feature_names = list(self.obs_names)
         if pad_state:
             self.feature_names = self.feature_names + PAD_FEATURE_NAMES
         if jump_flags:
             self.feature_names = self.feature_names + JUMP_FLAG_NAMES
+        if opp_buttons:
+            self.feature_names = self.feature_names + OPP_BUTTON_NAMES
+        self._opp_btn_idx = np.array([self.base_names.index(c)
+                                      for c in _OPP_BUTTON_COLS])
         self.state_dim = len(self.feature_names)
         self.action_dim = len(self.action_idx)
         self.invert_plan = build_invert_plan(self.base_names) if mirror else None
@@ -594,7 +757,7 @@ class BCDataset(IterableDataset):
             return self.lookup_table[np.asarray(idx)]
         return decode_actions(idx, self.bin_centers)
 
-    def _finalize_obs(self, obs, pads, flags):
+    def _finalize_obs(self, obs, pads, flags, buttons=None):
         if self.physical:
             obs = apply_physical_norm(obs, self.phys_scale, self.phys_flag)
         elif self.mean is not None:
@@ -604,12 +767,20 @@ class BCDataset(IterableDataset):
             parts.append(pads)                 # already 0-1
         if flags is not None:
             parts.append(flags)                # already 0-1
+        if buttons is not None:
+            parts.append(buttons)              # already 0/1
         return np.concatenate(parts, axis=1) if len(parts) > 1 else obs
 
     def __iter__(self):
         info = get_worker_info()
         files = self.files[info.id:: info.num_workers] if info else self.files
-        rng = np.random.default_rng(self.seed + (info.id if info else 0))
+        # fresh order every epoch: worker seeds change per DataLoader iteration;
+        # single-process falls back to an internal epoch counter.
+        if info is not None:
+            rng = np.random.default_rng(info.seed)
+        else:
+            self._epoch = getattr(self, "_epoch", -1) + 1
+            rng = np.random.default_rng((self.seed, self._epoch))
         order = rng.permutation(len(files)) if self.shuffle else range(len(files))
 
         for fi in order:
@@ -617,32 +788,42 @@ class BCDataset(IterableDataset):
             base_names = meta["feature_names"]
             a = arr.astype(np.float32)
 
+            if self.fix_jump_labels:         # BEFORE variants: mirror swaps whole
+                for r in meta["replays"]:    # car blocks, so repaired labels travel
+                    lo, L = r["start"], r["start"] + r["length"]
+                    fix_jump_labels(a[lo:L], base_names)
+                    fix_dodge_directions(a[lo:L], base_names)
+
             live = None
             if self.drop_noise:
                 live = np.ones(len(a), dtype=bool)
                 for r in meta["replays"]:
                     lo, L = r["start"], r["length"]
                     live[lo:lo + L] = live_play_mask(a[lo:lo + L], base_names,
-                                                     resume=self.resume)
+                                                     resume=self.resume,
+                                                     keep_countdown=self.keep_countdown,
+                                                     keep_post_goal=self.keep_post_goal)
             pads = None
             if self.pad_state:
                 pads = shard_pad_recharge(arr, meta)             # [total, 34] raw [0,1]
 
             variants = [(a, pads)]
             if self.mirror:
-                a_inv = apply_invert(a, self.invert_plan)        # RAW invert (swaps actions too)
-                pads_inv = pads[:, ::-1].copy() if pads is not None else None
-                variants.append((a_inv, pads_inv))
+                variants.append((apply_invert(a, self.invert_plan),  # RAW invert (swaps actions too)
+                                 pads[:, ::-1].copy() if pads is not None else None))
 
             rows = rng.permutation(len(a)) if self.shuffle else np.arange(len(a))
             if live is not None:
                 rows = rows[live[rows]]
+            prepared = []
             for frame, frame_pads in variants:
                 # jump/flip flags from THIS frame (mirror frame already has cars
                 # swapped, so player.* holds the inverted-perspective self -> correct)
                 flags = shard_jump_flags(frame, meta) if self.jump_flags else None
+                btns = (np.clip(frame[:, self._opp_btn_idx], 0.0, 1.0)
+                        if self.opp_buttons else None)
                 obs = self._finalize_obs(frame[:, self.obs_idx],
-                                         frame_pads, flags).astype(np.float32)
+                                         frame_pads, flags, btns).astype(np.float32)
                 act = frame[:, self.action_idx].astype(np.float32)  # already normalized
                 if self.lookup_table is not None:
                     ids = discretize_actions(np.clip(act, -1.0, 1.0),
@@ -650,26 +831,64 @@ class BCDataset(IterableDataset):
                     act = self._relabel[ids]                        # [N] int64 labels
                 elif self.discretize:
                     act = discretize_actions(np.clip(act, -1.0, 1.0), self.bin_centers)
-                for t in rows:
+                prepared.append((obs, act))
+            del variants, arr, a, pads              # keep worker RAM to the obs arrays
+
+            # joint (variant, row) order: every batch mixes base+mirror uniformly.
+            # Emitting the two views as sequential blocks (~700 steps each) leans
+            # the weights toward one perspective at a time -> loss oscillation.
+            pairs = np.stack([np.repeat(np.arange(len(prepared)), len(rows)),
+                              np.tile(rows, len(prepared))], axis=1)
+            if self.shuffle:
+                pairs = pairs[rng.permutation(len(pairs))]
+            if self.batch_frames:
+                B = self.batch_frames
+                a0 = prepared[0][1]
+                for i in range(0, len(pairs) - B + 1, B):   # drop ragged tail
+                    vs, ts = pairs[i:i + B, 0], pairs[i:i + B, 1]
+                    out_s = np.empty((B, prepared[0][0].shape[1]), np.float32)
+                    out_a = np.empty((B, *a0.shape[1:]), a0.dtype)
+                    for v in range(len(prepared)):
+                        m = vs == v
+                        obs, act = prepared[v]
+                        out_s[m] = obs[ts[m]]
+                        out_a[m] = act[ts[m]]
+                    yield torch.from_numpy(out_s), torch.from_numpy(out_a)
+            else:
+                for v, t in pairs:
+                    obs, act = prepared[v]
                     yield torch.as_tensor(obs[t]), torch.as_tensor(act[t])
 
 
 def build_bc_loader(shards_dir, batch_size=256, normalize="physical", shuffle=True,
                     num_workers=0, seed=0, drop_noise=True, resume="go",
                     pad_state=False, mirror=False, discretize=False, jump_flags=True,
-                    action_lookup=None):
+                    action_lookup=None, fix_jump_labels=False, opp_buttons=False,
+                    batched=False, keep_countdown=False, keep_post_goal=False):
     """DataLoader yielding (state[B, state_dim], action[B, 8]) for behavioral cloning.
     Defaults: physical obs normalization, kickoff/goal/demo frames dropped, and
     jump_flags=True (drop the 6 broken *_active counters, add 4 reconstructed
     can_jump/can_flip flags). Set mirror=True for the team-inverted 2x view;
     discretize=True for int64 multi-discrete class indices (head sizes ds.bin_counts),
     decode with ds.decode(idx); action_lookup=<path or [K,8] array> for single int64
-    labels[B] over a lookup table (train one K-way softmax, decode ds.decode(label))."""
+    labels[B] over a lookup table (train one K-way softmax, decode ds.decode(label));
+    fix_jump_labels=True to repair act.jump from dodge/jump counter events (10 fps
+    button-state sampling loses ~65%% of dodge presses otherwise); opp_buttons=True
+    to append the opponent's visible boost/jump inputs to the obs; batched=True to
+    have the DATASET emit pre-stacked [batch_size, ...] tensors (fast path — skips
+    per-frame collation; the DataLoader passes batches through); keep_countdown=True
+    to keep the stationary kickoff-countdown frames (deploy starts from exactly that
+    state); keep_post_goal=True to keep the goal->reset window (CAUTION: recorded
+    ball is frozen there — see live_play_mask)."""
     ds = BCDataset(shards_dir, normalize=normalize, shuffle=shuffle, seed=seed,
                    drop_noise=drop_noise, resume=resume, pad_state=pad_state,
                    mirror=mirror, discretize=discretize, jump_flags=jump_flags,
-                   action_lookup=action_lookup)
-    return torch.utils.data.DataLoader(ds, batch_size=batch_size, num_workers=num_workers), ds
+                   action_lookup=action_lookup, fix_jump_labels=fix_jump_labels,
+                   opp_buttons=opp_buttons,
+                   batch_frames=batch_size if batched else None,
+                   keep_countdown=keep_countdown, keep_post_goal=keep_post_goal)
+    return torch.utils.data.DataLoader(ds, batch_size=None if batched else batch_size,
+                                       num_workers=num_workers), ds
 
 
 if __name__ == "__main__":
