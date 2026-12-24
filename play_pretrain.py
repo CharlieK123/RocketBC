@@ -73,6 +73,33 @@ def load_policy(model_cls, path, device):
     return model
 
 
+def configure_pad_mapping(builder, engine):
+    """Map live timer indices to training pad indices; keep training XY intact.
+
+    RLGym 2.0.1 lists (-940, 3310) where RocketSim uses (-940, 3308).
+    Prefer coordinates from the exact arena supplying the timer array.
+    """
+    try:
+        pads = engine._arena.get_boost_pads()
+        xy = np.asarray([pad.get_pos().as_tuple()[:2] for pad in pads], dtype=np.float32)
+        source = "RocketSim arena"
+    except AttributeError:
+        from rlgym.rocket_league.common_values import BOOST_LOCATIONS
+        xy = np.asarray(BOOST_LOCATIONS, dtype=np.float32)[:, :2]
+        source = "RLGym constants"
+    if xy.shape != (34, 2):
+        raise ValueError(f"Expected 34 Soccar pads, got {xy.shape}")
+    distance = np.linalg.norm(builder.pad_xy[:, None, :] - xy[None, :, :], axis=-1)
+    order = distance.argmin(axis=1)
+    max_error = float(distance[np.arange(34), order].max())
+    if len(np.unique(order)) != 34 or max_error > 2.01:
+        raise ValueError(f"Cannot match all 34 training pads to {source}: max error {max_error:.3f} uu")
+    # Preserve the shared builder's blue/orange canonicalization and exact
+    # training coordinates. Only the raw timer indices are remapped.
+    builder._sim_pad_order = order
+    print(f"Boost mapping: 34/34 | {source} | max error {max_error:.2f} uu", flush=True)
+
+
 class TableParser(ActionParser):
     def __init__(self, table):
         self.table = table
@@ -225,6 +252,8 @@ def main():
         from rlgym.rocket_league.rlviser import RLViserRenderer
         renderer = RLViserRenderer(tick_rate=FPS)
 
+    engine = RocketSimEngine(rlbot_delay=False)
+    configure_pad_mapping(builder, engine)
     env = RLGym(
         state_mutator=MutatorSequence(FixedTeamSizeMutator(blue_size=1, orange_size=1), KickoffMutator()),
         obs_builder=obs_builder,
@@ -232,7 +261,7 @@ def main():
         reward_fn=GoalReward(),
         termination_cond=GoalCondition(),
         truncation_cond=TimeoutCondition(timeout_seconds=600),
-        transition_engine=RocketSimEngine(rlbot_delay=False),
+        transition_engine=engine,
         renderer=renderer,
     )
     print(f"Blue: {blue.name} | Orange: {orange.name} | {device} | {FPS:g} Hz | {'argmax' if args.greedy else 'sampling'}", flush=True)
